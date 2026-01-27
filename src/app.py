@@ -7,6 +7,107 @@ import os              # For file operations
 import requests        # For API calls to TMDB
 from sklearn.metrics.pairwise import cosine_similarity  # For calculating similarities
 
+# ============================================================================
+# USER SESSION MANAGEMENT (NEW)
+# ============================================================================
+
+# Initialize session state for user management
+if 'users_database' not in st.session_state:
+    st.session_state.users_database = {}  # Simulated database
+    st.session_state.next_user_id = 1000  # Start after MovieLens IDs
+
+if 'current_user' not in st.session_state:
+    st.session_state.current_user = None  # Track logged in user
+
+def create_or_get_user(selected_genres=None, movie_ratings=None):
+    """
+    Simulates user creation in a real database
+    Returns: user_id and user_data
+    """
+    # Check if we already have a user in this session
+    if st.session_state.current_user:
+        user_id = st.session_state.current_user
+        if user_id in st.session_state.users_database:
+            # Update existing user
+            user_data = st.session_state.users_database[user_id]
+            if selected_genres:
+                user_data['genres'] = list(set(user_data['genres'] + selected_genres))
+            if movie_ratings:
+                user_data['ratings'].update(movie_ratings)
+            user_data['last_active'] = pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')
+            user_data['sessions'] += 1
+            return user_id, user_data
+    
+    # Create new user
+    user_id = st.session_state.next_user_id
+    st.session_state.next_user_id += 1
+    
+    user_data = {
+        'user_id': user_id,
+        'username': f"user_{user_id}",
+        'genres': selected_genres or [],
+        'ratings': movie_ratings or {},
+        'created_at': pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'last_active': pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'recommendations_received': 0,
+        'sessions': 1,
+        'preference_vector': None  # Will be filled later
+    }
+    
+    # Store in "database"
+    st.session_state.users_database[user_id] = user_data
+    st.session_state.current_user = user_id
+    
+    # Simulate database write
+    print(f"📝 Created new user #{user_id} with {len(selected_genres or [])} genres")
+    
+    return user_id, user_data
+
+def show_user_dashboard(user_id):
+    """Show user's personal dashboard"""
+    if user_id not in st.session_state.users_database:
+        return
+    
+    user_data = st.session_state.users_database[user_id]
+    
+    st.subheader(f"👤 Your Profile (User #{user_id})")
+    
+    # User stats in columns
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("User ID", f"#{user_id}")
+    with col2:
+        st.metric("Genres Liked", len(user_data['genres']))
+    with col3:
+        st.metric("Movies Rated", len(user_data['ratings']))
+    with col4:
+        st.metric("Sessions", user_data['sessions'])
+    
+    # Show genres
+    if user_data['genres']:
+        st.write("**Your favorite genres:**")
+        cols = st.columns(4)
+        for idx, genre in enumerate(user_data['genres']):
+            with cols[idx % 4]:
+                st.markdown(f"• {genre}")
+    
+    # Show recent ratings
+    if user_data['ratings']:
+        st.write("**Your recent ratings:**")
+        for movie_id, rating in list(user_data['ratings'].items())[:5]:
+            movie_info = movies[movies['movie_id'] == movie_id]
+            if not movie_info.empty:
+                title = movie_info.iloc[0]['title']
+                stars = "⭐" * rating
+                st.write(f"• {title}: {stars}")
+    
+    st.caption(f"Member since: {user_data['created_at']}")
+    st.caption(f"Last active: {user_data['last_active']}")
+
+# ============================================================================
+# PAGE CONFIG
+# ============================================================================
+
 # Set page config - controls how the Streamlit page looks
 st.set_page_config(
     page_title="Movie Recommender",
@@ -319,6 +420,26 @@ st.markdown("""
 with st.sidebar:
     st.header("⚙️ Controls")
     
+    # Show current user status (NEW)
+    st.sidebar.markdown("### 👤 User Status")
+    if st.session_state.current_user:
+        user_id = st.session_state.current_user
+        if user_id in st.session_state.users_database:
+            user_data = st.session_state.users_database[user_id]
+            st.sidebar.success(f"Logged in as User #{user_id}")
+            st.sidebar.write(f"**Genres:** {len(user_data['genres'])}")
+            st.sidebar.write(f"**Ratings:** {len(user_data['ratings'])}")
+            
+            if st.sidebar.button("🔄 Refresh Profile", key="refresh_profile"):
+                st.info("Profile refreshed! Your data is saved.")
+        else:
+            st.sidebar.info("Not logged in")
+    else:
+        st.sidebar.info("Not logged in")
+        st.sidebar.caption("Create a profile to save your preferences")
+    
+    st.sidebar.markdown("---")
+    
     # User type selection
     user_type = st.radio(
         "I am a:",
@@ -363,6 +484,10 @@ with st.sidebar:
     st.write(f"**Users:** {user_item_matrix.shape[0]}")
     st.write(f"**Movies:** {user_item_matrix.shape[1]}")
     st.write(f"**Ratings:** {len(ratings):,}")
+    
+    # Show total registered users (NEW)
+    total_users = len(st.session_state.users_database)
+    st.write(f"**Registered Users:** {total_users}")
 
 # ============================================================================
 # COLLABORATIVE FILTERING FUNCTIONS (Existing Users)
@@ -572,7 +697,7 @@ else:
     popular_movie_ids = movie_features['popularity'].sort_values(ascending=False).head(8).index
     sample_movies = movies[movies['movie_id'].isin(popular_movie_ids)]
     
-    ratings = {}
+    ratings_dict = {}
     for idx, movie in sample_movies.iterrows():
         col1, col2, col3 = st.columns([3, 1, 1])
         with col1:
@@ -587,27 +712,50 @@ else:
                 options=["Haven't seen", "1", "2", "3", "4", "5"],
                 value="Haven't seen",
                 label_visibility="collapsed",
-                key=f"rating_{movie['movie_id']}"  # UNIQUE KEY ADDED
+                key=f"rating_{movie['movie_id']}"
             )
             if rating != "Haven't seen":
-                ratings[movie['movie_id']] = int(rating)
+                ratings_dict[movie['movie_id']] = int(rating)
     
-    # Step 3: Get Recommendations Button
+    # Step 3: Get Recommendations Button (UPDATED)
     if st.button("🎬 Get My Personalized Recommendations", type="primary", key="new_user_button"):
         if len(selected_genres) >= 1:
-            with st.spinner("🎯 Analyzing your preferences..."):
-                # Create user profile
-                user_vector = content_recommender.create_user_profile(
+            with st.spinner("🎯 Creating your profile and analyzing preferences..."):
+                # STEP 1: Create user in our system (NEW)
+                user_id, user_data = create_or_get_user(
                     selected_genres=selected_genres,
-                    rated_movies=ratings
+                    movie_ratings=ratings_dict
                 )
                 
-                # Get recommendations (exclude movies they already rated)
+                # STEP 2: Show welcome message (NEW)
+                st.success(f"""
+                ✅ **Welcome to the system, User #{user_id}!**
+                
+                Your profile has been created with:
+                - **{len(selected_genres)} genres** selected
+                - **{len(ratings_dict)} movies** rated
+                - Profile saved for future visits
+                """)
+                
+                # STEP 3: Create user profile vector
+                user_vector = content_recommender.create_user_profile(
+                    selected_genres=selected_genres,
+                    rated_movies=ratings_dict
+                )
+                
+                # Store the vector for future use (NEW)
+                st.session_state.users_database[user_id]['preference_vector'] = user_vector
+                
+                # STEP 4: Get recommendations
                 recommendations = content_recommender.recommend(
                     user_vector,
                     n_recommendations=num_recs,
-                    exclude_movies=list(ratings.keys())
+                    exclude_movies=list(ratings_dict.keys())
                 )
+                
+                # Update user stats (NEW)
+                st.session_state.users_database[user_id]['recommendations_received'] = len(recommendations)
+                st.session_state.users_database[user_id]['last_active'] = pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')
                 
                 # Display results
                 if recommendations:
@@ -643,6 +791,25 @@ else:
                                         st.caption(f"Similar to: {', '.join(similar_titles)}")
                             
                             st.markdown("---")
+                    
+                    # ADD USER DASHBOARD AFTER RECOMMENDATIONS (NEW)
+                    st.markdown("---")
+                    show_user_dashboard(user_id)
+                    
+                    # Add simulation of returning user (NEW)
+                    st.markdown("---")
+                    if st.button("🔁 Simulate: Come back tomorrow with saved profile", key="simulate_return"):
+                        st.info("""
+                        In a real system:
+                        1. Your profile would be saved in our database
+                        2. Tomorrow, you'd log in and see "Welcome back!"
+                        3. We'd show you new recommendations based on your evolving taste
+                        4. You could rate more movies to improve suggestions
+                        """)
+                        
+                        # Simulate returning user
+                        st.session_state.users_database[user_id]['sessions'] += 1
+                        st.success(f"Welcome back, User #{user_id}! Your profile has {len(st.session_state.users_database[user_id]['ratings'])} ratings.")
                 else:
                     st.warning("Couldn't generate recommendations. Try selecting more genres or rating more movies.")
         else:
@@ -660,3 +827,6 @@ st.markdown(
     "</div>",
     unsafe_allow_html=True
 )
+
+# Add timestamp (NEW)
+st.caption(f"Last updated: {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}")
